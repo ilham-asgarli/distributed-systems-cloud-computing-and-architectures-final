@@ -1,0 +1,96 @@
+services:
+  # Workload application: generates fluctuating CPU and memory load
+  app:
+    build: ./app
+    image: workload-app:latest
+    container_name: workload_app
+    restart: unless-stopped
+    environment:
+      BUSY_SECONDS: "30"
+      IDLE_SECONDS: "30"
+      MEM_CHUNK_MB: "20"
+      MEM_MAX_MB: "300"
+
+  # cAdvisor: monitors per-container CPU and memory metrics
+  cadvisor:
+    image: gcr.io/cadvisor/cadvisor:v0.49.1
+    container_name: cadvisor
+    restart: unless-stopped
+    privileged: true
+    ports:
+      - "8080:8080"
+    volumes:
+      - /:/rootfs:ro
+      - /var/run:/var/run:ro
+      - /sys:/sys:ro
+      - /var/lib/docker/:/var/lib/docker:ro
+      - /dev/disk/:/dev/disk:ro
+    devices:
+      - /dev/kmsg
+
+  # PostgreSQL: stores the collected metrics
+  db:
+    image: postgres:16-alpine
+    container_name: metrics_db
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: metrics
+      POSTGRES_PASSWORD: metrics
+      POSTGRES_DB: metrics
+    ports:
+      - "5432:5432"
+    volumes:
+      - ./db/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U metrics -d metrics"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  # Collector: reads cAdvisor metrics and writes them to the database
+  collector:
+    build: ./collector
+    image: metrics-collector:latest
+    container_name: metrics_collector
+    restart: unless-stopped
+    environment:
+      CADVISOR_URL: "http://cadvisor:8080"
+      APP_CONTAINER: "workload_app"
+      DB_HOST: "db"
+      DB_PORT: "5432"
+      DB_NAME: "metrics"
+      DB_USER: "metrics"
+      DB_PASSWORD: "metrics"
+      INTERVAL: "5"
+    volumes:
+      # read-only Docker socket, used to resolve the target container ID
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    depends_on:
+      cadvisor:
+        condition: service_started
+      app:
+        condition: service_started
+      db:
+        condition: service_healthy
+
+  # Grapher: renders CPU/memory graphs from the database (run on demand)
+  grapher:
+    build: ./grapher
+    image: metrics-grapher:latest
+    container_name: metrics_grapher
+    profiles: ["tools"]
+    environment:
+      DB_HOST: "db"
+      DB_PORT: "5432"
+      DB_NAME: "metrics"
+      DB_USER: "metrics"
+      DB_PASSWORD: "metrics"
+    volumes:
+      - ./output:/output
+    depends_on:
+      db:
+        condition: service_healthy
+
+volumes:
+  pgdata:
